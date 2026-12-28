@@ -1,156 +1,75 @@
-CryptXpress
+# CryptXpress
 
-**CryptXpress** is a Java-based file encryption and decryption desktop application featuring support for multiple cryptographic algorithms, a Swing-based GUI, database-backed operation logging, and modular design optimized for AI evaluation and academic grading.
+A Java 17 desktop file encryption and decryption utility using streaming Authenticated Encryption (AEAD) with a FlatLaf Swing UI and optional MySQL operation history logging.
 
----
+> **Breaking Change (v1.0):** CryptXpress v1.0 replaces legacy CBC/Blowfish/raw ChaCha20 encryption with the authenticated `CRXP` v1 format. Files encrypted with pre-1.0 versions cannot be decrypted by v1.0.
 
 ## Features
 
-* AES-256, Blowfish-128, and ChaCha20 encryption support
-* Swing GUI with FlatLaf theming
-* Secure key generation with base64 encoding
-* Operation history logging to a MySQL database
-* Configurable via `application.properties`
-* Thread-safe database connection pooling
-* Modular Java 17 codebase following best practices
-
----
+- **Authenticated Encryption (AEAD):** Supports **AES-256-GCM** and **ChaCha20-Poly1305** using Java 17's built-in JCA/SunJCE provider.
+- **Self-Describing Streaming Format (`CRXP` v1):** Files are streamed in 64 KB chunks with an 18-byte authenticated header (`magic || version || algId || 12-byte nonce`), preventing out-of-memory errors on large files and rejecting any tampering on decryption.
+- **Hardened Swing GUI:** FlatLaf desktop interface with masked key input (`JPasswordField`), raw-key copy button, 30-second clipboard auto-clear, and non-blocking background workers for crypto and database I/O.
+- **MySQL Audit Logging:** Pooled database connections via HikariCP with environment-variable credential configuration.
 
 ## Prerequisites
 
-Ensure the following are installed:
+- Java 17 (LTS)
+- Maven 3.8+
+- MySQL 8.0+ (optional; the app still encrypts/decrypts files if MySQL is not configured)
 
-* Java 17 (LTS)
-* IntelliJ IDEA (recommended)
-* Maven (automatically handled by IntelliJ)
-* MySQL Server (local)
+## Quick Start
 
----
+### 1. Clone and Build
 
-## Project Setup
-
-### 1. Clone the Repository
-
-Clone the project or extract the provided zip file into your working directory.
-
-```
-git clone https://github.com/your-repo/CryptXpress.git
+```bash
+git clone https://github.com/berserk-reasoned/CryptXpresss.git
+cd CryptXpresss
+mvn clean package
 ```
 
-### 2. Import into IntelliJ
+### 2. Configure MySQL (Optional)
 
-* Open IntelliJ IDEA.
-* Select **Open** and navigate to the extracted folder.
-* IntelliJ will automatically detect the Maven project and import dependencies.
+Run `database/setup.sql` in MySQL after replacing `CHANGE_ME_STRONG_PASSWORD`:
 
-### 3. Configure SDK and Language Level
-
-* Go to **File → Project Structure → Project**
-* Set **Project SDK** to Java 17
-* Set **Project language level** to **17 (Sealed types, always-strict floating point semantics)**
-
----
-
-## Database Configuration
-
-### 1. Create Database
-
-Use the provided SQL script:
-
-```sql
-database/setup.sql
+```bash
+mysql -u root -p < database/setup.sql
 ```
 
-Execute the script in your MySQL client or IDE to create:
+Set your database credentials via environment variables (recommended) or copy `src/main/resources/application.properties.example` to `src/main/resources/application.properties` (git-ignored):
 
-* Database: `file_encryptor_db`
-* Table: `operation_history`
-* User: `cryptxpress` with limited permissions
-
-### 2. Configure Credentials
-
-Open:
-
-```
-src/main/resources/application.properties
+```bash
+# Local MySQL (uses sslMode=PREFERRED for compatibility with default local setups)
+export CRYPTX_DB_URL="jdbc:mysql://localhost:3306/file_encryptor_db?sslMode=PREFERRED&serverTimezone=UTC"
+export CRYPTX_DB_USER="cryptxpress"
+export CRYPTX_DB_PASSWORD="your-strong-password"
 ```
 
-Ensure the following entries match your environment:
+For remote or production MySQL servers, use `sslMode=REQUIRED` (or `VERIFY_IDENTITY`).
 
-```properties
-db.url=jdbc:mysql://localhost:3306/file_encryptor_db
-db.username=cryptxpress
-db.password=U2VjdXJlUGFzczEyMyE=
+### 3. Run
+
+```bash
+java -jar target/cryptxpress-1.0.0.jar
 ```
 
-> Note: The password is base64 encoded. You may update it accordingly and re-encode.
+## Encrypted File Format (`CRXP` v1)
 
----
+| Offset | Length | Field | Notes |
+| ------ | ------ | ----- | ----- |
+| `0` | 4 bytes | Magic | ASCII `CRXP` |
+| `4` | 1 byte | Version | `0x01` |
+| `5` | 1 byte | Algorithm ID | `0x01` = AES-256-GCM, `0x02` = ChaCha20-Poly1305 |
+| `6` | 12 bytes | Nonce | Fresh `SecureRandom` 96-bit nonce per file |
+| `18` | variable | Ciphertext + Tag | Authenticated ciphertext + 128-bit AEAD tag (header bound as AAD) |
 
-## Running the Application
+## Running Tests
 
-### 1. Set the Main Class
-
-In IntelliJ:
-
-* Go to **Run → Edit Configurations**
-* Add a new **Application** configuration
-* Set the main class to:
-
-```
-com.encryptor.ui.MainFrame
+```bash
+mvn clean verify
 ```
 
-* Choose the module and Java 17 SDK
-* Apply and run
+## Security & Contributing
 
-Alternatively, right-click `MainFrame.java` → **Run**
-
----
-
-## Using CryptXpress
-
-1. Launch the GUI
-2. Select a file to encrypt or decrypt
-3. Choose the encryption method
-4. Enter or save the key
-5. View operation status and history
-
----
-
-## Project Structure Overview
-
-```
-src/main/java/com/encryptor/
-├── dao/OperationDAO.java
-├── model/OperationRecord.java
-├── service/
-│   ├── EncryptionService.java
-│   ├── FileEncryptor.java
-│   └── CryptoUtils.java
-├── ui/MainFrame.java
-└── util/DatabaseConnection.java
-
-src/main/resources/
-└── application.properties
-
-database/
-└── setup.sql
-```
-
----
-
-## Evaluation Considerations
-
-* Modular design using Java 17 features (e.g., records)
-* Clean separation of concerns (UI, logic, database)
-* Exception handling and code documentation present
-* Fully functional as a standalone application
-
----
-
-## Notes
-
-* Compatible with Java 17 and Maven standard directory structure
-* Uses Bouncy Castle for cryptographic support (configured via Maven)
-* Supports future expansion with additional algorithms and logging features
+- See [SECURITY.md](SECURITY.md) for cryptographic details and vulnerability reporting.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.
+- Licensed under the [MIT License](LICENSE).

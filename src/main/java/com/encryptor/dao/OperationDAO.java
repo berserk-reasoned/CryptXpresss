@@ -1,192 +1,137 @@
 package com.encryptor.dao;
 
 import com.encryptor.model.OperationRecord;
+import com.encryptor.model.OperationRecord.OperationStatus;
+import com.encryptor.model.OperationRecord.OperationType;
 import com.encryptor.util.DatabaseConnection;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.sql.*;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Data Access Object for logging and retrieving operation history.
- * Handles database operations with proper error handling and resource management.
+ * Data Access Object for persisting and querying operation history in MySQL.
  */
 public class OperationDAO {
 
-    /**
-     * Logs an operation to the database.
-     * @param record the operation record to log
-     * @return true if logging was successful, false otherwise
-     */
+    private static final Logger LOGGER = LoggerFactory.getLogger(OperationDAO.class);
+
+    private static final int MAX_FILE_NAME_LEN = 255;
+    private static final int MAX_PATH_LEN = 500;
+    private static final int MAX_METHOD_LEN = 32;
+    private static final int MAX_ERROR_LEN = 1000;
+    private static final int DEFAULT_LIMIT = 10;
+    private static final int MAX_LIMIT = 500;
+
+    private static final String INSERT_SQL = """
+            INSERT INTO operation_history
+                (operation_type, file_name, original_path, file_size, encryption_method, status, error_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """;
+
+    private static final String SELECT_RECENT_SQL = """
+            SELECT id, operation_type, file_name, original_path, file_size,
+                   encryption_method, status, error_message, timestamp
+            FROM operation_history
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?
+            """;
+
+    private static final String DELETE_ALL_SQL = "DELETE FROM operation_history";
+
     public boolean logOperation(OperationRecord record) {
         if (record == null || !record.isValid()) {
-            System.err.println("Invalid operation record provided for logging.");
+            LOGGER.warn("Skipping invalid OperationRecord: {}", record);
             return false;
         }
 
-        String query = """
-            INSERT INTO operation_history
-            (file_name, original_path, operation_type, encryption_method, timestamp, file_size, status, error_message)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """;
-
-        Connection conn = null;
-        try {
-            conn = DatabaseConnection.getConnection();
-            
-            try (PreparedStatement stmt = conn.prepareStatement(query)) {
-                stmt.setString(1, record.fileName());
-                stmt.setString(2, record.originalPath());
-                stmt.setString(3, record.operationType());
-                stmt.setString(4, record.encryptionMethod());
-                stmt.setTimestamp(5, Timestamp.valueOf(record.timestamp()));
-                stmt.setLong(6, record.fileSize());
-                stmt.setString(7, record.status());
-                stmt.setString(8, record.errorMessage());
-
-                int rowsAffected = stmt.executeUpdate();
-                return rowsAffected > 0;
-            }
-            
+        try (Connection conn = DatabaseConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(INSERT_SQL)) {
+            ps.setString(1, record.operationType().name());
+            ps.setString(2, truncate(record.fileName(), MAX_FILE_NAME_LEN));
+            ps.setString(3, truncate(record.originalPath(), MAX_PATH_LEN));
+            ps.setLong(4, record.fileSize());
+            ps.setString(5, truncate(record.encryptionMethod(), MAX_METHOD_LEN));
+            ps.setString(6, record.status().name());
+            ps.setString(7, truncate(record.errorMessage(), MAX_ERROR_LEN));
+            ps.executeUpdate();
+            return true;
         } catch (SQLException e) {
-            System.err.println("Failed to log operation to database: " + e.getMessage());
+            LOGGER.warn("Failed to log operation to database: {}", e.getMessage());
             return false;
-        } finally {
-            DatabaseConnection.closeConnection(conn);
         }
     }
 
-    /**
-     * Retrieves recent operations from the database.
-     * @param limit maximum number of operations to retrieve
-     * @return list of operation records
-     */
-    public List<OperationRecord> getRecentOperations(int limit) {
-        List<OperationRecord> operations = new ArrayList<>();
-        
-        if (limit <= 0) {
-            limit = 10; // Default limit
-        }
+    public List<OperationRecord> getRecentOperations(int limit) throws SQLException {
+        int safeLimit = (limit <= 0) ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
+        List<OperationRecord> records = new ArrayList<>();
 
-        String query = """
-            SELECT file_name, original_path, operation_type, encryption_method,
-                   timestamp, file_size, status, error_message
-            FROM operation_history
-            ORDER BY timestamp DESC
-            LIMIT ?
-        """;
+        try (Connection conn = DatabaseConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_RECENT_SQL)) {
+            ps.setInt(1, safeLimit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Timestamp ts = rs.getTimestamp("timestamp");
+                    LocalDateTime timestamp = (ts != null) ? ts.toLocalDateTime() : null;
 
-        Connection conn = null;
-        try {
-            conn = DatabaseConnection.getConnection();
-            
-            try (PreparedStatement stmt = conn.prepareStatement(query)) {
-                stmt.setInt(1, limit);
-
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        try {
-                            OperationRecord record = new OperationRecord(
-                                rs.getString("file_name"),
-                                rs.getString("original_path"),
-                                rs.getString("operation_type"),
-                                rs.getString("encryption_method"),
-                                rs.getLong("file_size"),
-                                rs.getString("status"),
-                                rs.getString("error_message"),
-                                rs.getTimestamp("timestamp").toLocalDateTime()
-                            );
-                            operations.add(record);
-                        } catch (Exception e) {
-                            System.err.println("Error parsing operation record: " + e.getMessage());
-                            // Continue processing other records
-                        }
-                    }
+                    records.add(new OperationRecord(
+                            rs.getLong("id"),
+                            parseEnum(OperationType.class, rs.getString("operation_type"), OperationType.ENCRYPT),
+                            rs.getString("file_name"),
+                            rs.getString("original_path"),
+                            rs.getLong("file_size"),
+                            rs.getString("encryption_method"),
+                            parseEnum(OperationStatus.class, rs.getString("status"), OperationStatus.FAILED),
+                            rs.getString("error_message"),
+                            timestamp
+                    ));
                 }
             }
-            
-        } catch (SQLException e) {
-            System.err.println("Failed to fetch operation history from database: " + e.getMessage());
-        } finally {
-            DatabaseConnection.closeConnection(conn);
         }
-
-        return operations;
+        return records;
     }
 
-    /**
-     * Gets the total count of operations in the database.
-     * @return total number of operations
-     */
-    public int getTotalOperationsCount() {
-        String query = "SELECT COUNT(*) FROM operation_history";
-        
-        Connection conn = null;
-        try {
-            conn = DatabaseConnection.getConnection();
-            
-            try (PreparedStatement stmt = conn.prepareStatement(query);
-                 ResultSet rs = stmt.executeQuery()) {
-                
-                if (rs.next()) {
-                    return rs.getInt(1);
-                }
-            }
-            
-        } catch (SQLException e) {
-            System.err.println("Failed to get operations count: " + e.getMessage());
-        } finally {
-            DatabaseConnection.closeConnection(conn);
-        }
-        
-        return 0;
-    }
-
-    /**
-     * Clears all operation history (for testing purposes).
-     * @return true if successful
-     */
-    public boolean clearHistory() {
-        String query = "DELETE FROM operation_history";
-        
-        Connection conn = null;
-        try {
-            conn = DatabaseConnection.getConnection();
-            
-            try (PreparedStatement stmt = conn.prepareStatement(query)) {
-                stmt.executeUpdate();
-                return true;
-            }
-            
-        } catch (SQLException e) {
-            System.err.println("Failed to clear operation history: " + e.getMessage());
-            return false;
-        } finally {
-            DatabaseConnection.closeConnection(conn);
+    public int clearHistory() throws SQLException {
+        try (Connection conn = DatabaseConnection.getConnection();
+             Statement stmt = conn.createStatement()) {
+            return stmt.executeUpdate(DELETE_ALL_SQL);
         }
     }
 
-    /**
-     * Tests if the database connection and table are accessible.
-     * @return true if database is accessible
-     */
     public boolean testDatabaseAccess() {
-        String query = "SELECT 1 FROM operation_history LIMIT 1";
-        
-        Connection conn = null;
-        try {
-            conn = DatabaseConnection.getConnection();
-            
-            try (PreparedStatement stmt = conn.prepareStatement(query)) {
-                stmt.executeQuery();
-                return true;
-            }
-            
+        try (Connection conn = DatabaseConnection.getConnection();
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT 1")) {
+            return rs.next();
         } catch (SQLException e) {
-            System.err.println("Database access test failed: " + e.getMessage());
+            LOGGER.debug("Database connectivity check failed: {}", e.getMessage());
             return false;
-        } finally {
-            DatabaseConnection.closeConnection(conn);
+        }
+    }
+
+    private static String truncate(String value, int maxLen) {
+        if (value == null || value.length() <= maxLen) {
+            return value;
+        }
+        return value.substring(0, maxLen);
+    }
+
+    private static <E extends Enum<E>> E parseEnum(Class<E> enumType, String raw, E fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Enum.valueOf(enumType, raw.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            return fallback;
         }
     }
 }

@@ -1,25 +1,23 @@
--- Setup.sql
-
 CREATE DATABASE IF NOT EXISTS file_encryptor_db
-    CHARACTER SET utf8mb4
-    COLLATE utf8mb4_0900_ai_ci;
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
 
 USE file_encryptor_db;
 
 CREATE TABLE IF NOT EXISTS operation_history (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    operation_type VARCHAR(16) NOT NULL,
     file_name VARCHAR(255) NOT NULL,
     original_path VARCHAR(500) NOT NULL,
-    operation_type ENUM('ENCRYPT', 'DECRYPT') NOT NULL,
-    encryption_method ENUM('AES-256', 'BLOWFISH-128', 'CHACHA20') NOT NULL,
-    timestamp DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
-    file_size BIGINT UNSIGNED,
-    status ENUM('SUCCESS', 'FAILED') DEFAULT 'SUCCESS',
-    error_message VARCHAR(1000),
-    INDEX idx_timestamp (timestamp)
+    file_size BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    encryption_method VARCHAR(32) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    error_message VARCHAR(1000) NULL,
+    timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_timestamp (timestamp DESC)
 );
 
-CREATE USER IF NOT EXISTS 'cryptxpress'@'localhost'
-    IDENTIFIED WITH caching_sha2_password BY 'SecurePass123!';
-
-GRANT INSERT, SELECT ON file_encryptor_db.operation_history TO 'cryptxpress'@'localhost';
+-- Replace 'CHANGE_ME_STRONG_PASSWORD' before running in your environment.
+CREATE USER IF NOT EXISTS 'cryptxpress'@'localhost' IDENTIFIED BY 'CHANGE_ME_STRONG_PASSWORD';
+GRANT INSERT, SELECT, DELETE ON file_encryptor_db.operation_history TO 'cryptxpress'@'localhost';
+FLUSH PRIVILEGES;
