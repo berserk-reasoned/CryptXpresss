@@ -27,6 +27,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.table.DefaultTableModel;
 import java.awt.BorderLayout;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
@@ -88,7 +89,7 @@ public class MainFrame extends JFrame {
         super("CryptXpress");
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
         setSize(960, 640);
-        setMinimumSize(800, 520);
+        setMinimumSize(new Dimension(800, 520));
         setLocationRelativeTo(null);
 
         initUI();
