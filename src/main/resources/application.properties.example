@@ -1,0 +1,12 @@
+# Copy to application.properties (git-ignored) or override via environment variables:
+#   CRYPTX_DB_URL, CRYPTX_DB_USER, CRYPTX_DB_PASSWORD
+#
+# Use sslMode=PREFERRED for default local MySQL setups.
+# Use sslMode=REQUIRED (or VERIFY_IDENTITY) for remote / production databases.
+
+db.url=jdbc:mysql://localhost:3306/file_encryptor_db?sslMode=PREFERRED&serverTimezone=UTC
+db.username=cryptxpress
+db.password=CHANGE_ME
+
+# Maximum file size in bytes (default: 100 MB)
+app.max_file_size=104857600

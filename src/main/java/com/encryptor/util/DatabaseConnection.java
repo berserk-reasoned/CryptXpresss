@@ -1,110 +1,97 @@
 package com.encryptor.util;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
 import java.io.InputStream;
-import java.sql.*;
-import java.util.Base64;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Properties;
 
 /**
- * Simplified database connection utility.
- * Handles JDBC connections with proper error handling and resource management.
+ * Thread-safe HikariCP database connection manager.
+ * Reads credentials from environment variables first, falling back to application.properties.
  */
 public final class DatabaseConnection {
-    
-    private static final Properties properties = new Properties();
-    private static boolean initialized = false;
-    
-    static {
-        try {
-            loadProperties();
-            initialized = true;
-        } catch (Exception e) {
-            System.err.println("Failed to initialize database configuration: " + e.getMessage());
-            e.printStackTrace();
-        }
-    }
-    
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(DatabaseConnection.class);
+    private static volatile HikariDataSource dataSource;
+
     private DatabaseConnection() {
-        // Utility class - prevent instantiation
     }
-    
-    private static void loadProperties() throws Exception {
-        try (InputStream input = DatabaseConnection.class.getResourceAsStream("/application.properties")) {
-            if (input == null) {
-                throw new IllegalStateException("Missing application.properties in resources folder.");
-            }
-            properties.load(input);
-        }
-    }
-    
-    /**
-     * Gets a database connection using properties configuration.
-     * @return Connection to the database
-     * @throws SQLException if connection fails
-     */
+
     public static Connection getConnection() throws SQLException {
-        if (!initialized) {
-            throw new SQLException("Database configuration not initialized properly.");
-        }
-        
-        try {
-            String url = properties.getProperty("db.url");
-            String user = properties.getProperty("db.username");
-            String encodedPassword = properties.getProperty("db.password");
-            
-            if (url == null || user == null || encodedPassword == null) {
-                throw new SQLException("Database configuration incomplete. Check application.properties file.");
-            }
-            
-            String password = new String(Base64.getDecoder().decode(encodedPassword));
-            
-            // Ensure MySQL driver is loaded
-            Class.forName("com.mysql.cj.jdbc.Driver");
-            
-            Connection connection = DriverManager.getConnection(url, user, password);
-            
-            // Test the connection
-            if (connection == null || connection.isClosed()) {
-                throw new SQLException("Failed to establish database connection.");
-            }
-            
-            return connection;
-            
-        } catch (ClassNotFoundException e) {
-            throw new SQLException("MySQL JDBC driver not found. Check your dependencies.", e);
-        } catch (IllegalArgumentException e) {
-            throw new SQLException("Invalid base64 encoded password in configuration.", e);
-        } catch (Exception e) {
-            throw new SQLException("Database connection failed: " + e.getMessage(), e);
+        return getDataSource().getConnection();
+    }
+
+    public static synchronized void shutdown() {
+        if (dataSource != null && !dataSource.isClosed()) {
+            dataSource.close();
+            dataSource = null;
         }
     }
-    
-    /**
-     * Safely closes a database connection.
-     * @param connection the connection to close
-     */
-    public static void closeConnection(Connection connection) {
-        if (connection != null) {
-            try {
-                if (!connection.isClosed()) {
-                    connection.close();
-                }
-            } catch (SQLException e) {
-                System.err.println("Error closing database connection: " + e.getMessage());
+
+    private static HikariDataSource getDataSource() throws SQLException {
+        HikariDataSource ds = dataSource;
+        if (ds != null && !ds.isClosed()) {
+            return ds;
+        }
+        synchronized (DatabaseConnection.class) {
+            if (dataSource == null || dataSource.isClosed()) {
+                dataSource = createDataSource();
             }
+            return dataSource;
         }
     }
-    
-    /**
-     * Tests if database connection is available.
-     * @return true if connection can be established
-     */
-    public static boolean testConnection() {
-        try (Connection conn = getConnection()) {
-            return conn != null && !conn.isClosed();
-        } catch (SQLException e) {
-            System.err.println("Database connection test failed: " + e.getMessage());
-            return false;
+
+    private static HikariDataSource createDataSource() throws SQLException {
+        Properties props = loadProperties();
+
+        String url = firstNonBlank(System.getenv("CRYPTX_DB_URL"), props.getProperty("db.url"));
+        String user = firstNonBlank(System.getenv("CRYPTX_DB_USER"), props.getProperty("db.username"));
+        String pass = firstNonBlank(System.getenv("CRYPTX_DB_PASSWORD"), props.getProperty("db.password"));
+
+        if (isBlank(url) || isBlank(user) || isBlank(pass)) {
+            throw new SQLException(
+                    "Database configuration missing. Set CRYPTX_DB_URL, CRYPTX_DB_USER, and CRYPTX_DB_PASSWORD "
+                            + "or provide src/main/resources/application.properties.");
         }
+
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(url);
+        config.setUsername(user);
+        config.setPassword(pass);
+        config.setMaximumPoolSize(5);
+        config.setMinimumIdle(1);
+        config.setConnectionTimeout(5_000);
+        config.setPoolName("CryptXpress-Pool");
+
+        Runtime.getRuntime().addShutdownHook(new Thread(DatabaseConnection::shutdown));
+        LOGGER.info("Initialized HikariCP connection pool for {}", url);
+        return new HikariDataSource(config);
+    }
+
+    public static Properties loadProperties() {
+        Properties props = new Properties();
+        try (InputStream in = DatabaseConnection.class.getClassLoader()
+                .getResourceAsStream("application.properties")) {
+            if (in != null) {
+                props.load(in);
+            }
+        } catch (IOException e) {
+            LOGGER.warn("Could not read application.properties; relying on environment variables.", e);
+        }
+        return props;
+    }
+
+    private static String firstNonBlank(String primary, String fallback) {
+        return !isBlank(primary) ? primary.trim() : (fallback != null ? fallback.trim() : null);
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isBlank();
     }
 }

@@ -2,601 +2,463 @@ package com.encryptor.ui;
 
 import com.encryptor.dao.OperationDAO;
 import com.encryptor.model.OperationRecord;
+import com.encryptor.model.OperationRecord.OperationStatus;
+import com.encryptor.service.CryptoUtils;
 import com.encryptor.service.EncryptionService;
-import com.encryptor.service.EncryptionService.CryptoException;
-import com.encryptor.service.EncryptionService.EncryptionMethod;
 import com.encryptor.service.EncryptionService.EncryptionResult;
-import com.formdev.flatlaf.FlatDarkLaf;
+import com.encryptor.service.FileEncryptor;
+import com.encryptor.util.DatabaseConnection;
 
-import javax.swing.*;
-import javax.swing.filechooser.FileNameExtensionFilter;
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JComboBox;
+import javax.swing.JFileChooser;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JPasswordField;
+import javax.swing.JScrollPane;
+import javax.swing.JSplitPane;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
+import javax.swing.JTextField;
+import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.table.DefaultTableModel;
-import java.awt.*;
-import java.awt.event.ActionEvent;
+import java.awt.BorderLayout;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.awt.Toolkit;
+import java.awt.datatransfer.Clipboard;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.StringSelection;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
-import java.io.File;
-import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.prefs.Preferences;
 
 /**
- * Main GUI frame for CryptXpress application.
- * Provides file encryption/decryption interface with operation history.
+ * Main Swing desktop interface for CryptXpress.
+ * Keeps all cryptographic and database I/O off the Event Dispatch Thread (EDT).
  */
 public class MainFrame extends JFrame {
-    private final EncryptionService cryptoService = new EncryptionService();
-    private final OperationDAO operationDAO = new OperationDAO();
-    private final ExecutorService executorService = Executors.newFixedThreadPool(2);
 
-    // UI Components
+    private static final int CLIPBOARD_CLEAR_MS = 30_000;
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private final EncryptionService encryptionService = new EncryptionService();
+    private final OperationDAO operationDAO = new OperationDAO();
+    private final ExecutorService cryptoExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "cryptx-crypto-worker");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService dbExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "cryptx-db-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
     private Path currentFile;
-    private JLabel fileLabel;
-    private JLabel fileSizeLabel;
-    private JComboBox<EncryptionMethod> methodCombo;
+    private String lastGeneratedBase64Key;
+    private Timer clipboardClearTimer;
+
+    private JTextField filePathField;
+    private JComboBox<FileEncryptor.Algorithm> methodCombo;
+    private JPasswordField keyInputField;
     private JTextArea keyDisplayArea;
-    private JTextField keyInputField;
-    private JProgressBar progressBar;
-    private JLabel statusLabel;
-    private JTable historyTable;
-    private DefaultTableModel historyModel;
+    private JButton browseButton;
     private JButton encryptButton;
     private JButton decryptButton;
+    private JButton copyKeyButton;
+    private JButton refreshHistoryButton;
     private JButton clearHistoryButton;
+    private JLabel statusLabel;
+    private DefaultTableModel historyModel;
 
     public MainFrame() {
-        initializeUI();
-        loadOperationHistory();
-        
-        // Add shutdown hook for proper cleanup
-        addWindowListener(new WindowAdapter() {
-            @Override
-            public void windowClosing(WindowEvent e) {
-                cleanup();
-            }
-        });
-    }
-
-    private static void run() {
-        try {
-            UIManager.setLookAndFeel(new FlatDarkLaf());
-        } catch (UnsupportedLookAndFeelException e) {
-            // Fallback to system look and feel
-            try {
-                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-            } catch (Exception ex) {
-                System.err.println("Failed to set system look and feel: " + ex.getMessage());
-            }
-
-        }
-
-        new MainFrame().setVisible(true);
-    }
-
-    private void initializeUI() {
-        setTitle("CryptXpress - File Encryption Suite");
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setSize(1200, 800);
+        super("CryptXpress");
+        setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+        setSize(960, 640);
+        setMinimumSize(800, 520);
         setLocationRelativeTo(null);
-        setMinimumSize(new Dimension(800, 600));
 
-        // Create main layout
-        JPanel mainPanel = new JPanel(new BorderLayout(10, 10));
-        mainPanel.setBorder(BorderFactory.createEmptyBorder(15, 15, 15, 15));
-
-        // Add components
-        mainPanel.add(createHeaderPanel(), BorderLayout.NORTH);
-        mainPanel.add(createTabbedPane(), BorderLayout.CENTER);
-        mainPanel.add(createStatusPanel(), BorderLayout.SOUTH);
-
-        add(mainPanel);
-        setupKeyboardShortcuts();
+        initUI();
+        registerWindowCleanup();
+        loadOperationHistory();
     }
 
-    private JPanel createHeaderPanel() {
-        JPanel headerPanel = new JPanel(new BorderLayout());
-        
-        // Title and subtitle
-        JLabel titleLabel = new JLabel("CryptXpress");
-        titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 28));
-        titleLabel.setForeground(new Color(0, 150, 255));
-        
-        JLabel subtitleLabel = new JLabel("Secure File Encryption & Decryption");
-        subtitleLabel.setFont(new Font("Segoe UI", Font.PLAIN, 14));
-        subtitleLabel.setForeground(Color.GRAY);
-        
-        JPanel titlePanel = new JPanel();
-        titlePanel.setLayout(new BoxLayout(titlePanel, BoxLayout.Y_AXIS));
-        titlePanel.add(titleLabel);
-        titlePanel.add(subtitleLabel);
-        
-        headerPanel.add(titlePanel, BorderLayout.WEST);
-        return headerPanel;
+    private void initUI() {
+        JPanel root = new JPanel(new BorderLayout(10, 10));
+        root.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+
+        JPanel controlsPanel = buildControlsPanel();
+        JPanel historyPanel = buildHistoryPanel();
+
+        JSplitPane splitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT, controlsPanel, historyPanel);
+        splitPane.setResizeWeight(0.45);
+        root.add(splitPane, BorderLayout.CENTER);
+
+        statusLabel = new JLabel("Ready");
+        statusLabel.setBorder(BorderFactory.createEmptyBorder(4, 2, 0, 2));
+        root.add(statusLabel, BorderLayout.SOUTH);
+
+        setContentPane(root);
     }
 
-    private JTabbedPane createTabbedPane() {
-        JTabbedPane tabbedPane = new JTabbedPane();
-        tabbedPane.addTab("Operations", createOperationsPanel());
-        tabbedPane.addTab("History", createHistoryPanel());
-        return tabbedPane;
-    }
-
-    private JPanel createOperationsPanel() {
-        JPanel panel = new JPanel();
-        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
-        
-        panel.add(createFileSelectionPanel());
-        panel.add(Box.createVerticalStrut(15));
-        panel.add(createEncryptionSettingsPanel());
-        panel.add(Box.createVerticalStrut(15));
-        panel.add(createActionButtonsPanel());
-        panel.add(Box.createVerticalStrut(15));
-        panel.add(createKeyManagementPanel());
-        panel.add(Box.createVerticalGlue());
-        
-        return panel;
-    }
-
-    private JPanel createFileSelectionPanel() {
-        JPanel panel = createTitledPanel("File Selection");
-        
-        fileLabel = new JLabel("No file selected");
-        fileSizeLabel = new JLabel("");
-        fileSizeLabel.setFont(new Font("Segoe UI", Font.PLAIN, 11));
-        fileSizeLabel.setForeground(Color.GRAY);
-        
-        JPanel fileInfoPanel = new JPanel();
-        fileInfoPanel.setLayout(new BoxLayout(fileInfoPanel, BoxLayout.Y_AXIS));
-        fileInfoPanel.add(fileLabel);
-        fileInfoPanel.add(fileSizeLabel);
-        
-        JButton browseButton = new JButton("Browse Files");
-        browseButton.addActionListener(e -> selectFile());
-        
-        panel.add(fileInfoPanel, BorderLayout.CENTER);
-        panel.add(browseButton, BorderLayout.EAST);
-        
-        return panel;
-    }
-
-    private JPanel createEncryptionSettingsPanel() {
-        JPanel panel = createTitledPanel("Encryption Settings");
-        
-        JPanel settingsPanel = new JPanel(new GridBagLayout());
+    private JPanel buildControlsPanel() {
+        JPanel panel = new JPanel(new GridBagLayout());
+        panel.setBorder(BorderFactory.createTitledBorder("Encrypt / Decrypt File (CRXP v1 AEAD)"));
         GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(5, 5, 5, 5);
-        gbc.anchor = GridBagConstraints.WEST;
-        
-        // Method selection
-        gbc.gridx = 0; gbc.gridy = 0;
-        settingsPanel.add(new JLabel("Encryption Method:"), gbc);
-        gbc.gridx = 1; gbc.fill = GridBagConstraints.HORIZONTAL;
-        methodCombo = new JComboBox<>(EncryptionMethod.values());
-        methodCombo.setToolTipText("Select encryption algorithm");
-        settingsPanel.add(methodCombo, gbc);
-        
-        // Key input for decryption
-        gbc.gridx = 0; gbc.gridy = 1; gbc.fill = GridBagConstraints.NONE;
-        settingsPanel.add(new JLabel("Decryption Key:"), gbc);
-        gbc.gridx = 1; gbc.fill = GridBagConstraints.HORIZONTAL;
-        keyInputField = new JTextField();
-        keyInputField.setToolTipText("Enter decryption key for encrypted files");
-        settingsPanel.add(keyInputField, gbc);
-        
-        panel.add(settingsPanel, BorderLayout.CENTER);
-        return panel;
-    }
+        gbc.insets = new Insets(6, 6, 6, 6);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
 
-    private JPanel createActionButtonsPanel() {
-        JPanel panel = new JPanel(new GridLayout(1, 2, 10, 0));
-        
+        // Row 0: File picker
+        gbc.gridx = 0;
+        gbc.gridy = 0;
+        gbc.weightx = 0;
+        panel.add(new JLabel("File:"), gbc);
+
+        filePathField = new JTextField();
+        filePathField.setEditable(false);
+        gbc.gridx = 1;
+        gbc.weightx = 1.0;
+        panel.add(filePathField, gbc);
+
+        browseButton = new JButton("Browse...");
+        browseButton.addActionListener(e -> selectFile());
+        gbc.gridx = 2;
+        gbc.weightx = 0;
+        panel.add(browseButton, gbc);
+
+        // Row 1: Algorithm selector
+        gbc.gridx = 0;
+        gbc.gridy = 1;
+        gbc.weightx = 0;
+        panel.add(new JLabel("Algorithm:"), gbc);
+
+        methodCombo = new JComboBox<>(FileEncryptor.Algorithm.values());
+        gbc.gridx = 1;
+        gbc.gridwidth = 2;
+        gbc.weightx = 1.0;
+        panel.add(methodCombo, gbc);
+        gbc.gridwidth = 1;
+
+        // Row 2: Decryption key input (masked)
+        gbc.gridx = 0;
+        gbc.gridy = 2;
+        gbc.weightx = 0;
+        panel.add(new JLabel("Decrypt Key (Base64):"), gbc);
+
+        keyInputField = new JPasswordField();
+        gbc.gridx = 1;
+        gbc.gridwidth = 2;
+        gbc.weightx = 1.0;
+        panel.add(keyInputField, gbc);
+        gbc.gridwidth = 1;
+
+        // Row 3: Action buttons
+        JPanel buttonBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         encryptButton = new JButton("Encrypt File");
-        encryptButton.setFont(new Font("Segoe UI", Font.BOLD, 14));
-        encryptButton.addActionListener(e -> performEncryption());
-        
+        encryptButton.addActionListener(e -> startEncryption());
         decryptButton = new JButton("Decrypt File");
-        decryptButton.setFont(new Font("Segoe UI", Font.BOLD, 14));
-        decryptButton.addActionListener(e -> performDecryption());
-        
-        panel.add(encryptButton);
-        panel.add(decryptButton);
-        
-        return panel;
-    }
+        decryptButton.addActionListener(e -> startDecryption());
+        copyKeyButton = new JButton("Copy Key");
+        copyKeyButton.setEnabled(false);
+        copyKeyButton.addActionListener(e -> copyKeyToClipboard());
 
-    private JPanel createKeyManagementPanel() {
-        JPanel panel = createTitledPanel("Generated Keys");
-        
-        keyDisplayArea = new JTextArea(4, 50);
+        buttonBar.add(encryptButton);
+        buttonBar.add(decryptButton);
+        buttonBar.add(copyKeyButton);
+
+        gbc.gridx = 1;
+        gbc.gridy = 3;
+        gbc.gridwidth = 2;
+        panel.add(buttonBar, gbc);
+        gbc.gridwidth = 1;
+
+        // Row 4: Generated key display
+        gbc.gridx = 0;
+        gbc.gridy = 4;
+        gbc.anchor = GridBagConstraints.NORTHWEST;
+        panel.add(new JLabel("Generated Key:"), gbc);
+
+        keyDisplayArea = new JTextArea(3, 40);
         keyDisplayArea.setEditable(false);
-        keyDisplayArea.setFont(new Font("Consolas", Font.PLAIN, 12));
         keyDisplayArea.setLineWrap(true);
-        keyDisplayArea.setWrapStyleWord(true);
-        keyDisplayArea.setToolTipText("Generated encryption keys will appear here");
-        
-        JScrollPane scrollPane = new JScrollPane(keyDisplayArea);
-        scrollPane.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED);
-        
-        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        JButton copyButton = new JButton("Copy Key");
-        copyButton.addActionListener(e -> copyKeyToClipboard());
-        JButton clearButton = new JButton("Clear");
-        clearButton.addActionListener(e -> keyDisplayArea.setText(""));
-        
-        buttonPanel.add(copyButton);
-        buttonPanel.add(clearButton);
-        
-        panel.add(scrollPane, BorderLayout.CENTER);
-        panel.add(buttonPanel, BorderLayout.SOUTH);
-        
+        keyDisplayArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        gbc.gridx = 1;
+        gbc.gridwidth = 2;
+        gbc.weighty = 1.0;
+        gbc.fill = GridBagConstraints.BOTH;
+        panel.add(new JScrollPane(keyDisplayArea), gbc);
+
         return panel;
     }
 
-    private JPanel createHistoryPanel() {
-        JPanel panel = new JPanel(new BorderLayout());
-        
-        // Create table model and table
-        String[] columnNames = {"Timestamp", "Operation", "File Name", "Method", "Status"};
-        historyModel = new DefaultTableModel(columnNames, 0) {
+    private JPanel buildHistoryPanel() {
+        JPanel panel = new JPanel(new BorderLayout(6, 6));
+        panel.setBorder(BorderFactory.createTitledBorder("Operation History"));
+
+        String[] columns = {"Time", "Operation", "File", "Size (B)", "Algorithm", "Status", "Error"};
+        historyModel = new DefaultTableModel(columns, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
-                return false; // Make table read-only
+                return false;
             }
         };
-        
-        historyTable = new JTable(historyModel);
-        historyTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        historyTable.getTableHeader().setReorderingAllowed(false);
-        
-        // Set column widths
-        historyTable.getColumnModel().getColumn(0).setPreferredWidth(150);
-        historyTable.getColumnModel().getColumn(1).setPreferredWidth(80);
-        historyTable.getColumnModel().getColumn(2).setPreferredWidth(200);
-        historyTable.getColumnModel().getColumn(3).setPreferredWidth(120);
-        historyTable.getColumnModel().getColumn(4).setPreferredWidth(80);
-        
-        JScrollPane scrollPane = new JScrollPane(historyTable);
-        
-        // Control panel
-        JPanel controlPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        JButton refreshButton = new JButton("Refresh");
-        refreshButton.addActionListener(e -> loadOperationHistory());
-        
+
+        JTable table = new JTable(historyModel);
+        table.setAutoCreateRowSorter(true);
+        panel.add(new JScrollPane(table), BorderLayout.CENTER);
+
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        refreshHistoryButton = new JButton("Refresh History");
+        refreshHistoryButton.addActionListener(e -> loadOperationHistory());
         clearHistoryButton = new JButton("Clear History");
         clearHistoryButton.addActionListener(e -> clearHistory());
-        
-        controlPanel.add(refreshButton);
-        controlPanel.add(clearHistoryButton);
-        
-        panel.add(scrollPane, BorderLayout.CENTER);
-        panel.add(controlPanel, BorderLayout.SOUTH);
-        
-        return panel;
-    }
+        toolbar.add(refreshHistoryButton);
+        toolbar.add(clearHistoryButton);
+        panel.add(toolbar, BorderLayout.SOUTH);
 
-    private JPanel createStatusPanel() {
-        JPanel panel = new JPanel(new BorderLayout());
-        
-        statusLabel = new JLabel("Ready");
-        statusLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
-        
-        progressBar = new JProgressBar();
-        progressBar.setStringPainted(true);
-        progressBar.setString("");
-        progressBar.setVisible(false);
-        
-        panel.add(statusLabel, BorderLayout.WEST);
-        panel.add(progressBar, BorderLayout.CENTER);
-        
-        return panel;
-    }
-
-    private JPanel createTitledPanel(String title) {
-        JPanel panel = new JPanel(new BorderLayout());
-        panel.setBorder(BorderFactory.createTitledBorder(
-            BorderFactory.createEtchedBorder(), title));
         return panel;
     }
 
     private void selectFile() {
-        JFileChooser fileChooser = new JFileChooser();
-        fileChooser.setFileSelectionMode(JFileChooser.FILES_ONLY);
-        fileChooser.setMultiSelectionEnabled(false);
-        
-        // Set last used directory
-        Preferences prefs = Preferences.userNodeForPackage(MainFrame.class);
-        String lastDir = prefs.get("last_directory", System.getProperty("user.home"));
-        fileChooser.setCurrentDirectory(new File(lastDir));
-        
-        if (fileChooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
-            currentFile = fileChooser.getSelectedFile().toPath();
-            
-            // Save last used directory
-            prefs.put("last_directory", currentFile.getParent().toString());
-            
-            // Update UI
-            fileLabel.setText(currentFile.getFileName().toString());
-            
-            try {
-                long fileSize = java.nio.file.Files.size(currentFile);
-                fileSizeLabel.setText(String.format("Size: %,d bytes", fileSize));
-            } catch (IOException e) {
-                fileSizeLabel.setText("Size: Unknown");
+        JFileChooser chooser = new JFileChooser();
+        if (currentFile != null) {
+            Path parent = currentFile.getParent();
+            if (parent != null) {
+                chooser.setCurrentDirectory(parent.toFile());
             }
-            
-            updateStatus("File selected: " + currentFile.getFileName());
+        }
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            currentFile = chooser.getSelectedFile().toPath();
+            filePathField.setText(currentFile.toAbsolutePath().toString());
+            clearDisplayedKey();
+            statusLabel.setText("Selected: " + currentFile.getFileName());
         }
     }
 
-    private void performEncryption() {
-        if (!validateFileSelection()) return;
-        
-        setUIEnabled(false);
-        showProgress("Encrypting file...");
-        
-        executorService.submit(() -> {
+    private void startEncryption() {
+        // Capture all Swing state on EDT
+        Path fileToProcess = this.currentFile;
+        FileEncryptor.Algorithm selectedAlg = (FileEncryptor.Algorithm) methodCombo.getSelectedItem();
+
+        if (!validateSelectedFile(fileToProcess) || selectedAlg == null) {
+            return;
+        }
+
+        clearDisplayedKey();
+        setBusy(true);
+        statusLabel.setText("Encrypting " + fileToProcess.getFileName() + "...");
+
+        cryptoExecutor.submit(() -> {
             try {
-                EncryptionMethod method = (EncryptionMethod) methodCombo.getSelectedItem();
-                EncryptionResult result = cryptoService.encryptFile(currentFile, method);
-                
+                EncryptionResult result = encryptionService.encryptFile(fileToProcess, selectedAlg);
+                OperationRecord record = OperationRecord.encrypt(
+                        fileToProcess, selectedAlg.displayName, OperationStatus.SUCCESS, null);
+                logOperationAsync(record);
+
                 SwingUtilities.invokeLater(() -> {
-                    keyDisplayArea.setText("Encryption Key:\n" + result.getBase64Key());
-                    updateStatus("File encrypted successfully: " + result.getEncryptedFile().getFileName());
-                    
-                    // Log successful operation
-                    OperationRecord record = OperationRecord.encrypt(
-                        currentFile, method.toString(), "SUCCESS", null);
-                    operationDAO.logOperation(record);
-                    loadOperationHistory();
-                    
-                    showSuccess("Encryption completed successfully!\nEncrypted file: " + 
-                              result.getEncryptedFile().getFileName());
+                    this.lastGeneratedBase64Key = result.base64Key();
+                    keyDisplayArea.setText("Encryption Key:\n" + result.base64Key());
+                    copyKeyButton.setEnabled(true);
+                    statusLabel.setText("Encrypted to: " + result.outputPath().getFileName());
+                    setBusy(false);
                 });
-                
-            } catch (CryptoException | IOException e) {
+            } catch (Exception ex) {
+                OperationRecord record = OperationRecord.encrypt(
+                        fileToProcess, selectedAlg.displayName, OperationStatus.FAILED, ex.getMessage());
+                logOperationAsync(record);
+
                 SwingUtilities.invokeLater(() -> {
-                    // Log failed operation
-                    OperationRecord record = OperationRecord.encrypt(
-                        currentFile, methodCombo.getSelectedItem().toString(), "FAILED", e.getMessage());
-                    operationDAO.logOperation(record);
-                    loadOperationHistory();
-                    
-                    showError("Encryption Failed", "Failed to encrypt file: " + e.getMessage());
-                });
-            } finally {
-                SwingUtilities.invokeLater(() -> {
-                    hideProgress();
-                    setUIEnabled(true);
+                    showError("Encryption failed: " + ex.getMessage());
+                    statusLabel.setText("Encryption failed.");
+                    setBusy(false);
                 });
             }
         });
     }
 
-    private void performDecryption() {
-        if (!validateFileSelection() || !validateDecryptionKey()) return;
-        
-        setUIEnabled(false);
-        showProgress("Decrypting file...");
-        
-        executorService.submit(() -> {
+    private void startDecryption() {
+        // Capture and wipe Swing input immediately on EDT
+        Path fileToProcess = this.currentFile;
+        if (!validateSelectedFile(fileToProcess)) {
+            return;
+        }
+
+        char[] keyChars = keyInputField.getPassword();
+        String base64Key = new String(keyChars).trim();
+        CryptoUtils.wipe(keyChars);
+        keyInputField.setText("");
+
+        if (base64Key.isEmpty()) {
+            showError("Please enter the Base64 decryption key.");
+            return;
+        }
+
+        setBusy(true);
+        statusLabel.setText("Decrypting " + fileToProcess.getFileName() + "...");
+
+        cryptoExecutor.submit(() -> {
+            String detectedAlg = encryptionService.detectAlgorithmName(fileToProcess);
             try {
-                EncryptionMethod method = (EncryptionMethod) methodCombo.getSelectedItem();
-                String key = keyInputField.getText().trim();
-                
-                Path decryptedFile = cryptoService.decryptFile(currentFile, key, method);
-                
+                Path outputPath = encryptionService.decryptFile(fileToProcess, base64Key);
+                OperationRecord record = OperationRecord.decrypt(
+                        fileToProcess, detectedAlg, OperationStatus.SUCCESS, null);
+                logOperationAsync(record);
+
                 SwingUtilities.invokeLater(() -> {
-                    updateStatus("File decrypted successfully: " + decryptedFile.getFileName());
-                    
-                    // Log successful operation
-                    OperationRecord record = OperationRecord.decrypt(
-                        currentFile, method.toString(), "SUCCESS", null);
-                    operationDAO.logOperation(record);
-                    loadOperationHistory();
-                    
-                    showSuccess("Decryption completed successfully!\nDecrypted file: " + 
-                              decryptedFile.getFileName());
+                    statusLabel.setText("Decrypted to: " + outputPath.getFileName());
+                    setBusy(false);
                 });
-                
-            } catch (CryptoException | IOException e) {
+            } catch (Exception ex) {
+                OperationRecord record = OperationRecord.decrypt(
+                        fileToProcess, detectedAlg, OperationStatus.FAILED, ex.getMessage());
+                logOperationAsync(record);
+
                 SwingUtilities.invokeLater(() -> {
-                    // Log failed operation
-                    OperationRecord record = OperationRecord.decrypt(
-                        currentFile, methodCombo.getSelectedItem().toString(), "FAILED", e.getMessage());
-                    operationDAO.logOperation(record);
-                    loadOperationHistory();
-                    
-                    showError("Decryption Failed", "Failed to decrypt file: " + e.getMessage());
-                });
-            } finally {
-                SwingUtilities.invokeLater(() -> {
-                    hideProgress();
-                    setUIEnabled(true);
+                    showError("Decryption failed: " + ex.getMessage());
+                    statusLabel.setText("Decryption failed.");
+                    setBusy(false);
                 });
             }
         });
     }
 
-    private boolean validateFileSelection() {
-        if (currentFile == null) {
-            showError("No File Selected", "Please select a file to process.");
+    private boolean validateSelectedFile(Path file) {
+        if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file)) {
+            showError("Please select a readable file first.");
             return false;
         }
-        
-        if (!java.nio.file.Files.exists(currentFile)) {
-            showError("File Not Found", "The selected file does not exist.");
-            return false;
-        }
-        
         return true;
     }
 
-    private boolean validateDecryptionKey() {
-        String key = keyInputField.getText().trim();
-        if (key.isEmpty()) {
-            showError("No Decryption Key", "Please enter the decryption key.");
-            return false;
+    private void copyKeyToClipboard() {
+        if (lastGeneratedBase64Key == null || lastGeneratedBase64Key.isBlank()) {
+            return;
         }
-        
-        // Basic validation for Base64 format
-        try {
-            java.util.Base64.getDecoder().decode(key);
-        } catch (IllegalArgumentException e) {
-            showError("Invalid Key Format", "The decryption key must be in Base64 format.");
-            return false;
+        String copiedKey = lastGeneratedBase64Key;
+        Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
+        clipboard.setContents(new StringSelection(copiedKey), null);
+        statusLabel.setText("Key copied to clipboard (auto-clears in 30s).");
+
+        if (clipboardClearTimer != null) {
+            clipboardClearTimer.stop();
         }
-        
-        return true;
+        clipboardClearTimer = new Timer(CLIPBOARD_CLEAR_MS, e -> {
+            try {
+                if (clipboard.isDataFlavorAvailable(DataFlavor.stringFlavor)) {
+                    Object current = clipboard.getData(DataFlavor.stringFlavor);
+                    if (copiedKey.equals(current)) {
+                        clipboard.setContents(new StringSelection(""), null);
+                    }
+                }
+            } catch (Exception ignored) {
+                // Clipboard may be temporarily locked by OS
+            }
+        });
+        clipboardClearTimer.setRepeats(false);
+        clipboardClearTimer.start();
+    }
+
+    private void clearDisplayedKey() {
+        this.lastGeneratedBase64Key = null;
+        keyDisplayArea.setText("");
+        copyKeyButton.setEnabled(false);
+    }
+
+    private void logOperationAsync(OperationRecord record) {
+        dbExecutor.submit(() -> {
+            boolean logged = operationDAO.logOperation(record);
+            if (logged) {
+                loadOperationHistory();
+            }
+        });
     }
 
     private void loadOperationHistory() {
-        executorService.submit(() -> {
+        dbExecutor.submit(() -> {
             try {
-                var operations = operationDAO.getRecentOperations(100);
-                
+                List<OperationRecord> records = operationDAO.getRecentOperations(100);
                 SwingUtilities.invokeLater(() -> {
                     historyModel.setRowCount(0);
-                    DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-                    
-                    for (OperationRecord record : operations) {
-                        Object[] row = {
-                            record.timestamp().format(formatter),
-                            record.operationType(),
-                            record.fileName(),
-                            record.encryptionMethod(),
-                            record.status()
-                        };
-                        historyModel.addRow(row);
+                    for (OperationRecord r : records) {
+                        String time = (r.timestamp() != null) ? TIME_FMT.format(r.timestamp()) : "";
+                        historyModel.addRow(new Object[]{
+                                time,
+                                r.operationType().name(),
+                                r.fileName(),
+                                r.fileSize(),
+                                r.encryptionMethod(),
+                                r.status().name(),
+                                r.errorMessage() != null ? r.errorMessage() : ""
+                        });
                     }
                 });
-            } catch (Exception e) {
-                SwingUtilities.invokeLater(() -> 
-                    showError("History Load Error", "Failed to load operation history: " + e.getMessage()));
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() ->
+                        statusLabel.setText("History unavailable (check MySQL configuration)."));
             }
         });
     }
 
     private void clearHistory() {
-        int result = JOptionPane.showConfirmDialog(
-            this,
-            "Are you sure you want to clear all operation history?",
-            "Confirm Clear History",
-            JOptionPane.YES_NO_OPTION,
-            JOptionPane.WARNING_MESSAGE
-        );
-        
-        if (result == JOptionPane.YES_OPTION) {
-            executorService.submit(() -> {
-                boolean success = operationDAO.clearHistory();
-                SwingUtilities.invokeLater(() -> {
-                    if (success) {
-                        historyModel.setRowCount(0);
-                        updateStatus("Operation history cleared");
-                    } else {
-                        showError("Clear Failed", "Failed to clear operation history");
-                    }
-                });
-            });
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                "Delete all operation history records from the database?",
+                "Confirm Clear History",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE);
+        if (confirm != JOptionPane.YES_OPTION) {
+            return;
         }
-    }
-
-    private void copyKeyToClipboard() {
-        String key = keyDisplayArea.getText();
-        if (!key.isEmpty()) {
-            java.awt.datatransfer.StringSelection selection = 
-                new java.awt.datatransfer.StringSelection(key);
-            java.awt.Toolkit.getDefaultToolkit().getSystemClipboard().setContents(selection, null);
-            updateStatus("Key copied to clipboard");
-        }
-    }
-
-    private void setUIEnabled(boolean enabled) {
-        encryptButton.setEnabled(enabled);
-        decryptButton.setEnabled(enabled);
-        methodCombo.setEnabled(enabled);
-        keyInputField.setEnabled(enabled);
-        clearHistoryButton.setEnabled(enabled);
-    }
-
-    private void showProgress(String message) {
-        statusLabel.setText(message);
-        progressBar.setIndeterminate(true);
-        progressBar.setString(message);
-        progressBar.setVisible(true);
-    }
-
-    private void hideProgress() {
-        progressBar.setVisible(false);
-        progressBar.setIndeterminate(false);
-        statusLabel.setText("Ready");
-    }
-
-    private void updateStatus(String message) {
-        statusLabel.setText(message);
-    }
-
-    private void showError(String title, String message) {
-        JOptionPane.showMessageDialog(this, message, title, JOptionPane.ERROR_MESSAGE);
-    }
-
-    private void showSuccess(String message) {
-        JOptionPane.showMessageDialog(this, message, "Success", JOptionPane.INFORMATION_MESSAGE);
-    }
-
-    private void setupKeyboardShortcuts() {
-        // Ctrl+O for file selection
-        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
-            .put(KeyStroke.getKeyStroke("control O"), "openFile");
-        getRootPane().getActionMap().put("openFile", new AbstractAction() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                selectFile();
-            }
-        });
-        
-        // Ctrl+E for encryption
-        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
-            .put(KeyStroke.getKeyStroke("control E"), "encrypt");
-        getRootPane().getActionMap().put("encrypt", new AbstractAction() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                if (encryptButton.isEnabled()) performEncryption();
-            }
-        });
-        
-        // Ctrl+D for decryption
-        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
-            .put(KeyStroke.getKeyStroke("control D"), "decrypt");
-        getRootPane().getActionMap().put("decrypt", new AbstractAction() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                if (decryptButton.isEnabled()) performDecryption();
-            }
-        });
-    }
-
-    private void cleanup() {
-        if (executorService != null && !executorService.isShutdown()) {
-            executorService.shutdown();
+        dbExecutor.submit(() -> {
             try {
-                if (!executorService.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                    executorService.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                executorService.shutdownNow();
-                Thread.currentThread().interrupt();
+                int deleted = operationDAO.clearHistory();
+                SwingUtilities.invokeLater(() -> {
+                    historyModel.setRowCount(0);
+                    statusLabel.setText("Cleared " + deleted + " history record(s).");
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() ->
+                        showError("Failed to clear history: " + ex.getMessage()));
             }
-        }
+        });
     }
 
-    public static void main(String[] args) {
-        // Set system properties for better rendering
-        System.setProperty("awt.useSystemAAFontSettings", "on");
-        System.setProperty("swing.aatext", "true");
-        
-        SwingUtilities.invokeLater(MainFrame::run);
+    private void setBusy(boolean busy) {
+        browseButton.setEnabled(!busy);
+        encryptButton.setEnabled(!busy);
+        decryptButton.setEnabled(!busy);
+        methodCombo.setEnabled(!busy);
+    }
+
+    private void showError(String message) {
+        JOptionPane.showMessageDialog(this, message, "CryptXpress Error", JOptionPane.ERROR_MESSAGE);
+    }
+
+    private void registerWindowCleanup() {
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                clearDisplayedKey();
+                if (clipboardClearTimer != null) {
+                    clipboardClearTimer.stop();
+                }
+                cryptoExecutor.shutdownNow();
+                dbExecutor.shutdownNow();
+                DatabaseConnection.shutdown();
+            }
+        });
     }
 }
