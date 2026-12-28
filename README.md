@@ -1,5 +1,8 @@
 # CryptXpress
 
+[![CI](https://github.com/berserk-reasoned/CryptXpresss/actions/workflows/ci.yml/badge.svg)](https://github.com/berserk-reasoned/CryptXpresss/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A Java 17 desktop file encryption and decryption utility using streaming Authenticated Encryption (AEAD) with a FlatLaf Swing UI and optional MySQL operation history logging.
 
 > **Breaking Change (v1.0):** CryptXpress v1.0 replaces legacy CBC/Blowfish/raw ChaCha20 encryption with the authenticated `CRXP` v1 format. Files encrypted with pre-1.0 versions cannot be decrypted by v1.0.
